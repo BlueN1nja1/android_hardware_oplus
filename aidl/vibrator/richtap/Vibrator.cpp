@@ -28,7 +28,12 @@ namespace {
     constexpr uint32_t kRichTapPrebakedTick = 4096;
     constexpr uint32_t kRichTapPrebakedClick = 4097;
     constexpr uint32_t kRichTapPrebakedHeavy = 4098;
+    constexpr uint8_t kMaxStreamAmplitude = 56;  // arg=28 -> ~2187 mV ceiling (safe for 1680 mV LRA)
 
+    int32_t stopHardware() {
+        int32_t stopIndex = -1;
+        return aac_vibra_stop(&stopIndex);
+    }
 }  // namespace
 
 namespace aidl {
@@ -72,14 +77,20 @@ namespace aidl {
                             return true;
                         case Effect::CLICK:
                         case Effect::POP:
-                            *effectId = kRichTapPrebakedClick;
-                            *fallbackDurationMs = 18;
+                            *effectId = kRichTapPrebakedTick;
+                            *fallbackDurationMs = 14;
                             return true;
                         case Effect::DOUBLE_CLICK:
+                            *effectId = kRichTapPrebakedClick;
+                            *fallbackDurationMs = 88;
+                            return true;
                         case Effect::THUD:
-                        case Effect::HEAVY_CLICK:
                             *effectId = kRichTapPrebakedHeavy;
-                            *fallbackDurationMs = 30;
+                            *fallbackDurationMs = 36;
+                            return true;
+                        case Effect::HEAVY_CLICK:
+                            *effectId = kRichTapPrebakedTick;
+                            *fallbackDurationMs = 13;
                             return true;
                         default:
                             return false;
@@ -98,7 +109,7 @@ namespace aidl {
                             *out = {kRichTapPrebakedTick, 14, 1.00f};
                             return true;
                         case CompositePrimitive::QUICK_RISE:
-                            *out = {kRichTapPrebakedClick, 25, 0.88f};
+                            *out = {kRichTapPrebakedTick, 14, 0.85f};
                             return true;
                         case CompositePrimitive::QUICK_FALL:
                             *out = {kRichTapPrebakedHeavy, 24, 0.80f};
@@ -144,6 +155,115 @@ namespace aidl {
                                 }
                             }
                         } else if (item.type == WorkItem::Type::COMPOSE) {
+                            bool isGestureRamp = (item.composite.size() >= 10 &&
+                            item.composite.front().primitive == CompositePrimitive::LOW_TICK &&
+                            item.composite.back().primitive == CompositePrimitive::LOW_TICK &&
+                            item.composite.back().scale > item.composite.front().scale);
+                            if (isGestureRamp) {
+                                for (const auto& e : item.composite) {
+                                    if (e.primitive != CompositePrimitive::LOW_TICK || e.delayMs != 0) {
+                                        isGestureRamp = false;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (isGestureRamp) {
+                                constexpr int32_t kRampStepMs = 35;
+                                constexpr int32_t kRampRiseMs = 420;
+                                constexpr int32_t kMinAmp = 3;
+                                constexpr int32_t kMaxAmp = 9;
+
+                                int32_t totalWaitMs = static_cast<int32_t>(item.composite.size()) * 16;
+                                int32_t riseMs = std::min(totalWaitMs, kRampRiseMs);
+                                int32_t riseSteps = std::max(1, riseMs / kRampStepMs);
+
+                                lock.unlock();
+                                bool started = false;
+                                {
+                                    std::lock_guard<std::mutex> hwLock(mHwMutex);
+                                    bool stillActive = false;
+                                    {
+                                        std::lock_guard<std::mutex> stateLock(mMutex);
+                                        stillActive = (!mShutdown && !mInExternalControl && mActiveJobId == item.jobId);
+                                    }
+                                    if (stillActive) {
+                                        aac_vibra_setAmplitude(static_cast<uint8_t>(kMinAmp));
+                                        if (aac_vibra_on(static_cast<uint32_t>(totalWaitMs)) >= 0) {
+                                            std::lock_guard<std::mutex> stateLock(mMutex);
+                                            mRampActive = true;
+                                            started = true;
+                                        }
+                                    }
+                                }
+                                lock.lock();
+
+                                if (started) {
+                                    for (int32_t step = 1; step <= riseSteps; ++step) {
+                                        bool cancelled = mCv.wait_for(
+                                            lock, std::chrono::milliseconds(kRampStepMs),
+                                                                      [this, &item] { return mShutdown || mActiveJobId != item.jobId; });
+                                        if (cancelled) {
+                                            completed = false;
+                                            break;
+                                        }
+
+                                        size_t idx = std::min(
+                                            item.composite.size() - 1,
+                                                              (static_cast<size_t>(step) * item.composite.size()) /
+                                                              static_cast<size_t>(riseSteps));
+                                        float s = item.composite[idx].scale;
+                                        int32_t amp = std::clamp<int32_t>(
+                                            static_cast<int32_t>(std::lround(kMinAmp + s * (kMaxAmp - kMinAmp))),
+                                                                          kMinAmp, kMaxAmp);
+
+                                        lock.unlock();
+                                        {
+                                            std::lock_guard<std::mutex> hwLock(mHwMutex);
+                                            bool stillActive = false;
+                                            {
+                                                std::lock_guard<std::mutex> stateLock(mMutex);
+                                                stillActive = (mRampActive && !mShutdown && !mInExternalControl &&
+                                                mActiveJobId == item.jobId);
+                                            }
+                                            if (stillActive) {
+                                                aac_vibra_setAmplitude(static_cast<uint8_t>(amp));
+                                            }
+                                        }
+                                        lock.lock();
+                                    }
+
+                                    if (completed) {
+                                        int32_t remainingMs = totalWaitMs - (riseSteps * kRampStepMs);
+                                        if (remainingMs > 0) {
+                                            bool cancelled = mCv.wait_for(
+                                                lock, std::chrono::milliseconds(remainingMs),
+                                                                          [this, &item] { return mShutdown || mActiveJobId != item.jobId; });
+                                            if (cancelled) {
+                                                completed = false;
+                                            }
+                                        }
+                                    }
+
+                                    lock.unlock();
+                                    {
+                                        std::lock_guard<std::mutex> hwLock(mHwMutex);
+                                        bool shouldStop = false;
+                                        uint8_t restoreAmp = 255;
+                                        {
+                                            std::lock_guard<std::mutex> stateLock(mMutex);
+                                            shouldStop = mRampActive;
+                                            mRampActive = false;
+                                            restoreAmp = mLastAmplitude;
+                                        }
+                                        if (shouldStop) {
+                                            stopHardware();
+                                            aac_vibra_setAmplitude(restoreAmp);
+                                        }
+                                    }
+                                    lock.lock();
+                                }
+                            } else {
                             bool isSliderBurst = (item.composite.size() >= 2 &&
                             item.composite[0].primitive == CompositePrimitive::LOW_TICK &&
                             item.composite[1].primitive == CompositePrimitive::LOW_TICK &&
@@ -228,7 +348,7 @@ namespace aidl {
                                     break;
                                 }
 
-                                int32_t waitMs = (playedMs > 0) ? playedMs : mapping.durationMs;
+                                int32_t waitMs = std::max(playedMs, mapping.durationMs) + 8;
                                 if (waitMs > 0) {
                                     bool cancelled = mCv.wait_for(
                                         lock, std::chrono::milliseconds(waitMs),
@@ -240,6 +360,7 @@ namespace aidl {
                                 }
                             }
                         }
+                    }
 
                         if (completed && !mShutdown && mActiveJobId == item.jobId && item.callback != nullptr) {
                             auto cb = item.callback;
@@ -260,14 +381,22 @@ namespace aidl {
 
                 ndk::ScopedAStatus Vibrator::off() {
                     std::lock_guard<std::mutex> hwLock(mHwMutex);
+                    bool wasRamp = false;
+                    uint8_t restoreAmp = 255;
                     {
                         std::lock_guard<std::mutex> lock(mMutex);
                         ++mActiveJobId;
                         mPendingJob.reset();
+                        wasRamp = mRampActive;
+                        mRampActive = false;
+                        restoreAmp = mLastAmplitude;
                     }
                     mCv.notify_all();
 
-                    int32_t ret = aac_vibra_off();
+                    int32_t ret = stopHardware();
+                    if (wasRamp) {
+                        aac_vibra_setAmplitude(restoreAmp);
+                    }
                     if (ret) {
                         ALOGE("AAC off failed: %d", ret);
                         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
@@ -284,6 +413,8 @@ namespace aidl {
 
                     std::lock_guard<std::mutex> hwLock(mHwMutex);
                     uint64_t jobId = 0;
+                    bool wasRamp = false;
+                    uint8_t restoreAmp = 255;
                     {
                         std::lock_guard<std::mutex> lock(mMutex);
                         if (mInExternalControl) {
@@ -291,10 +422,18 @@ namespace aidl {
                         }
                         jobId = ++mActiveJobId;
                         mPendingJob.reset();
+                        wasRamp = mRampActive;
+                        mRampActive = false;
+                        restoreAmp = mLastAmplitude;
                     }
                     mCv.notify_all();
 
-                    int32_t ret = aac_vibra_looper_on(static_cast<uint32_t>(timeoutMs));
+                    if (wasRamp) {
+                        stopHardware();
+                        aac_vibra_setAmplitude(restoreAmp);
+                    }
+
+                    int32_t ret = aac_vibra_on(static_cast<uint32_t>(timeoutMs));
                     if (ret < 0) {
                         ALOGE("AAC on failed: %d", ret);
                         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
@@ -341,8 +480,14 @@ namespace aidl {
                                                             return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
                                                     }
 
-                                                    if (effect == Effect::CLICK && es == EffectStrength::MEDIUM) {
-                                                        strength = RICHTAP_CLICK_MEDIUM_STRENGTH;
+                                                    if (effect == Effect::CLICK) {
+                                                        if (es == EffectStrength::LIGHT) {
+                                                            strength = 50;  // Level 0, 11ms (lightest keyboard/touch tier)
+                                                        } else if (es == EffectStrength::MEDIUM) {
+                                                            strength = RICHTAP_LIGHT_STRENGTH;  // Level 1, 11ms (crisp, not heavy)
+                                                        }
+                                                    } else if (effect == Effect::HEAVY_CLICK && es == EffectStrength::MEDIUM) {
+                                                        strength = RICHTAP_STRONG_STRENGTH;  // Level 2, 100% punch for Effect 5
                                                     }
 
                                                     if (effect == Effect::TEXTURE_TICK) {
@@ -372,6 +517,8 @@ namespace aidl {
 
                                                     std::lock_guard<std::mutex> hwLock(mHwMutex);
                                                     uint64_t jobId = 0;
+                                                    bool wasRamp = false;
+                                                    uint8_t restoreAmp = 255;
                                                     {
                                                         std::lock_guard<std::mutex> lock(mMutex);
                                                         if (mInExternalControl) {
@@ -379,8 +526,16 @@ namespace aidl {
                                                         }
                                                         jobId = ++mActiveJobId;
                                                         mPendingJob.reset();
+                                                        wasRamp = mRampActive;
+                                                        mRampActive = false;
+                                                        restoreAmp = mLastAmplitude;
                                                     }
                                                     mCv.notify_all();
+
+                                                    if (wasRamp) {
+                                                        stopHardware();
+                                                        aac_vibra_setAmplitude(restoreAmp);
+                                                    }
 
                                                     int32_t ret = aac_vibra_looper_prebaked_effect(effectId, strength);
                                                     if (ret < 0) {
@@ -427,16 +582,18 @@ namespace aidl {
                                                                                              return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_ILLEGAL_ARGUMENT));
                                                                                          }
 
+                                                                                         uint8_t tmp = static_cast<uint8_t>(std::clamp<int32_t>(
+                                                                                             static_cast<int32_t>(std::lround(amplitude * static_cast<float>(kMaxStreamAmplitude))),
+                                                                                             2, static_cast<int32_t>(kMaxStreamAmplitude)));
+
                                                                                          std::lock_guard<std::mutex> hwLock(mHwMutex);
                                                                                          {
                                                                                              std::lock_guard<std::mutex> lock(mMutex);
                                                                                              if (mInExternalControl) {
                                                                                                  return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
                                                                                              }
+                                                                                             mLastAmplitude = tmp;
                                                                                          }
-
-                                                                                         uint8_t tmp = static_cast<uint8_t>(
-                                                                                             std::clamp<int32_t>(static_cast<int32_t>(std::lround(amplitude * 255.0f)), 1, 255));
 
                                                                                          int32_t ret = aac_vibra_setAmplitude(tmp);
                                                                                          if (ret) {
@@ -449,17 +606,25 @@ namespace aidl {
 
                                                                                      ndk::ScopedAStatus Vibrator::setExternalControl(bool enabled) {
                                                                                          std::lock_guard<std::mutex> hwLock(mHwMutex);
+                                                                                         bool wasRamp = false;
+                                                                                         uint8_t restoreAmp = 255;
                                                                                          {
                                                                                              std::lock_guard<std::mutex> lock(mMutex);
                                                                                              mInExternalControl = enabled;
                                                                                              if (enabled) {
                                                                                                  ++mActiveJobId;
                                                                                                  mPendingJob.reset();
+                                                                                                 wasRamp = mRampActive;
+                                                                                                 mRampActive = false;
+                                                                                                 restoreAmp = mLastAmplitude;
                                                                                              }
                                                                                          }
                                                                                          if (enabled) {
                                                                                              mCv.notify_all();
-                                                                                             aac_vibra_off();
+                                                                                             stopHardware();
+                                                                                             if (wasRamp) {
+                                                                                                 aac_vibra_setAmplitude(restoreAmp);
+                                                                                             }
                                                                                          }
 
                                                                                          return ndk::ScopedAStatus::ok();

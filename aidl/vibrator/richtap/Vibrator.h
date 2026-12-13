@@ -86,6 +86,8 @@ namespace aidl {
           bool mInExternalControl{false};
           uint64_t mActiveJobId{0};
           std::optional<WorkItem> mPendingJob;
+          uint8_t mLastAmplitude{56};
+          bool mRampActive{false};
         };
 
       }  // namespace vibrator
