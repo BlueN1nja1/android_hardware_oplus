@@ -77,6 +77,8 @@ namespace aidl {
           static bool mapEffect(Effect effect, uint32_t* effectId, int32_t* fallbackDurationMs);
           static bool mapPrimitive(CompositePrimitive primitive, PrimitiveMapping* out);
           void workerLoop();
+          int32_t stopHardware();
+          void stopRampHardwareLocked(uint8_t restoreAmp);
 
           std::mutex mHwMutex;
           std::mutex mMutex;
@@ -86,7 +88,7 @@ namespace aidl {
           bool mInExternalControl{false};
           uint64_t mActiveJobId{0};
           std::optional<WorkItem> mPendingJob;
-          uint8_t mLastAmplitude{56};
+          uint8_t mLastAmplitude{96};
           bool mRampActive{false};
         };
 
