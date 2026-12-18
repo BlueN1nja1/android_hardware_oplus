@@ -29,7 +29,11 @@ namespace {
     constexpr uint32_t kRichTapPrebakedTick = 4096;
     constexpr uint32_t kRichTapPrebakedClick = 4097;
     constexpr uint32_t kRichTapPrebakedHeavy = 4098;
-    constexpr uint8_t kMaxStreamAmplitude = 96;  // arg=48 -> 3750 mV ceiling (matches SLA0815 3700 mV)
+    constexpr uint8_t kMaxStreamAmplitude = 116;        // arg=58 -> 4531 mV (< 200 ms: short / UI)
+    constexpr uint8_t kMaxMediumStreamAmplitude = 152;  // arg=76 -> 5937 mV (200-799 ms: power-off 500 ms)
+    constexpr uint8_t kMaxRingStreamAmplitude = 176;    // arg=88 -> 6875 mV (>= 800 ms: calling 1000 ms)
+    constexpr int32_t kMediumStreamThresholdMs = 200;
+    constexpr int32_t kRingStreamThresholdMs = 800;
 
 }  // namespace
 
@@ -73,6 +77,19 @@ namespace aidl {
                 void Vibrator::stopRampHardwareLocked(uint8_t restoreAmp) {
                         stopHardware();
                         aac_vibra_setAmplitude(restoreAmp);
+                }
+
+                uint8_t Vibrator::scaleAmplitude(float amplitude, StreamTier tier) {
+                    uint8_t cap = kMaxStreamAmplitude;
+                    if (tier == StreamTier::RING) {
+                        cap = kMaxRingStreamAmplitude;
+                    } else if (tier == StreamTier::MEDIUM) {
+                        cap = kMaxMediumStreamAmplitude;
+                    }
+                    const int32_t maxAmp = static_cast<int32_t>(cap);
+                    return static_cast<uint8_t>(std::clamp<int32_t>(
+                        static_cast<int32_t>(std::lround(amplitude * static_cast<float>(maxAmp))),
+                                                                    2, maxAmp));
                 }
 
                 bool Vibrator::mapEffect(Effect effect, uint32_t* effectId, int32_t* fallbackDurationMs) {
@@ -160,6 +177,10 @@ namespace aidl {
                                 if (cancelled) {
                                     completed = false;
                                 }
+                            }
+                            if (completed && mActiveJobId == item.jobId) {
+                                mStreamTier = StreamTier::SHORT;
+                                mLastAmplitude = scaleAmplitude(mLastAmplitudeFloat, StreamTier::SHORT);
                             }
                         } else if (item.type == WorkItem::Type::COMPOSE) {
                             bool isGestureRamp = (item.composite.size() >= 10 &&
@@ -387,19 +408,21 @@ namespace aidl {
 
                 ndk::ScopedAStatus Vibrator::off() {
                     std::lock_guard<std::mutex> hwLock(mHwMutex);
-                    bool wasRamp = false;
+                    bool shouldRestoreAmp = false;
                     {
                         std::lock_guard<std::mutex> lock(mMutex);
                         ++mActiveJobId;
                         mPendingJob.reset();
-                        wasRamp = mRampActive;
+                        shouldRestoreAmp = mRampActive || (mStreamTier != StreamTier::SHORT);
                         mRampActive = false;
+                        mStreamTier = StreamTier::SHORT;
+                        mLastAmplitudeFloat = 1.0f;
                         mLastAmplitude = kMaxStreamAmplitude;
                     }
                     mCv.notify_all();
 
                     int32_t ret = stopHardware();
-                    if (wasRamp) {
+                    if (shouldRestoreAmp) {
                         aac_vibra_setAmplitude(kMaxStreamAmplitude);
                     }
                     if (ret) {
@@ -429,7 +452,15 @@ namespace aidl {
                         mPendingJob.reset();
                         wasRamp = mRampActive;
                         mRampActive = false;
-                        amp = mLastAmplitude;
+                        if (timeoutMs >= kRingStreamThresholdMs) {
+                            mStreamTier = StreamTier::RING;
+                        } else if (timeoutMs >= kMediumStreamThresholdMs) {
+                            mStreamTier = StreamTier::MEDIUM;
+                        } else {
+                            mStreamTier = StreamTier::SHORT;
+                        }
+                        amp = scaleAmplitude(mLastAmplitudeFloat, mStreamTier);
+                        mLastAmplitude = amp;
                     }
                     mCv.notify_all();
 
@@ -533,6 +564,8 @@ namespace aidl {
                                                         mPendingJob.reset();
                                                         wasRamp = mRampActive;
                                                         mRampActive = false;
+                                                        mStreamTier = StreamTier::SHORT;
+                                                        mLastAmplitude = scaleAmplitude(mLastAmplitudeFloat, StreamTier::SHORT);
                                                         restoreAmp = mLastAmplitude;
                                                     }
                                                     mCv.notify_all();
@@ -587,16 +620,15 @@ namespace aidl {
                                                                                              return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_ILLEGAL_ARGUMENT));
                                                                                          }
 
-                                                                                         uint8_t tmp = static_cast<uint8_t>(std::clamp<int32_t>(
-                                                                                             static_cast<int32_t>(std::lround(amplitude * static_cast<float>(kMaxStreamAmplitude))),
-                                                                                             2, static_cast<int32_t>(kMaxStreamAmplitude)));
-
                                                                                          std::lock_guard<std::mutex> hwLock(mHwMutex);
+                                                                                         uint8_t tmp = kMaxStreamAmplitude;
                                                                                          {
                                                                                              std::lock_guard<std::mutex> lock(mMutex);
                                                                                              if (mInExternalControl) {
                                                                                                  return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
                                                                                              }
+                                                                                             mLastAmplitudeFloat = amplitude;
+                                                                                             tmp = scaleAmplitude(amplitude, mStreamTier);
                                                                                              mLastAmplitude = tmp;
                                                                                          }
 
@@ -621,6 +653,8 @@ namespace aidl {
                                                                                                  mPendingJob.reset();
                                                                                                  wasRamp = mRampActive;
                                                                                                  mRampActive = false;
+                                                                                                 mStreamTier = StreamTier::SHORT;
+                                                                                                 mLastAmplitude = scaleAmplitude(mLastAmplitudeFloat, StreamTier::SHORT);
                                                                                                  restoreAmp = mLastAmplitude;
                                                                                              }
                                                                                          }
@@ -704,7 +738,9 @@ namespace aidl {
                                                                                                                                                    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
                                                                                                                                                }
                                                                                                                                                uint64_t jobId = ++mActiveJobId;
-                                                                                                                                               mPendingJob = WorkItem{
+                                                                                                                                               mStreamTier = StreamTier::SHORT;
+                                                                                                                                               mLastAmplitude = scaleAmplitude(mLastAmplitudeFloat, StreamTier::SHORT);
+                                                                                                                               mPendingJob = WorkItem{
                                                                                                                                                    WorkItem::Type::COMPOSE,
                                                                                                                                                    jobId,
                                                                                                                                                    0,

@@ -74,8 +74,15 @@ namespace aidl {
             float strengthFactor;
           };
 
+          enum class StreamTier : uint8_t {
+            SHORT,
+            MEDIUM,
+            RING,
+          };
+
           static bool mapEffect(Effect effect, uint32_t* effectId, int32_t* fallbackDurationMs);
           static bool mapPrimitive(CompositePrimitive primitive, PrimitiveMapping* out);
+          static uint8_t scaleAmplitude(float amplitude, StreamTier tier);
           void workerLoop();
           int32_t stopHardware();
           void stopRampHardwareLocked(uint8_t restoreAmp);
@@ -88,7 +95,9 @@ namespace aidl {
           bool mInExternalControl{false};
           uint64_t mActiveJobId{0};
           std::optional<WorkItem> mPendingJob;
-          uint8_t mLastAmplitude{96};
+          uint8_t mLastAmplitude{116};
+          float mLastAmplitudeFloat{1.0f};
+          StreamTier mStreamTier{StreamTier::SHORT};
           bool mRampActive{false};
         };
 
